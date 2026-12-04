@@ -26,7 +26,7 @@ jobs:
   build-android-arm64:
     name: Build prism-engine for Android ARM64
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -45,7 +45,7 @@ jobs:
         with:
           packages: 'platform-tools ndk;27.2.12479018'
 
-      - name: Configure Cargo for Android
+      - name: Configure Android NDK compilers
         shell: bash
         run: |
           set -euo pipefail
@@ -54,32 +54,51 @@ jobs:
           NDK_DIR="$SDK_ROOT/ndk/27.2.12479018"
 
           if [ ! -d "$NDK_DIR" ]; then
-            echo "ERROR: NDK not found at $NDK_DIR"
+            echo "ERROR: NDK not found: $NDK_DIR"
             echo "ANDROID_HOME=${ANDROID_HOME:-not set}"
             echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-not set}"
             exit 1
           fi
 
           TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
           LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
           READELF="$TOOLCHAIN/llvm-readelf"
+          AR="$TOOLCHAIN/llvm-ar"
 
-          if [ ! -x "$LINKER" ]; then
-            echo "ERROR: Android linker not found: $LINKER"
-            exit 1
-          fi
+          for TOOL in "$LINKER" "$READELF" "$AR"; do
+            if [ ! -x "$TOOL" ]; then
+              echo "ERROR: Required NDK tool not found: $TOOL"
+              exit 1
+            fi
+          done
 
-          if [ ! -x "$READELF" ]; then
-            echo "ERROR: llvm-readelf not found: $READELF"
-            exit 1
-          fi
-
-          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
-          echo "ANDROID_LLVM_READELF=$READELF" >> "$GITHUB_ENV"
+          # Rust linker
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$LINKER" >> "$GITHUB_ENV"
 
-          echo "Android NDK configured successfully"
+          # cc-rs / aws-lc-sys native C compiler
+          echo "CC_aarch64-linux-android=$LINKER" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$LINKER" >> "$GITHUB_ENV"
+          echo "TARGET_CC=$LINKER" >> "$GITHUB_ENV"
+          echo "CC=$LINKER" >> "$GITHUB_ENV"
+
+          # Native archiver
+          echo "AR_aarch64-linux-android=$AR" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$AR" >> "$GITHUB_ENV"
+          echo "TARGET_AR=$AR" >> "$GITHUB_ENV"
+          echo "AR=$AR" >> "$GITHUB_ENV"
+
+          # Android NDK paths
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_LLVM_READELF=$READELF" >> "$GITHUB_ENV"
+
+          echo "=== C compiler ==="
           "$LINKER" --version
+
+          echo "=== Archiver ==="
+          "$AR" --version
+
+          echo "Android NDK compiler configuration completed."
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -145,12 +164,21 @@ jobs:
               print("WARNING: Expected rustix target dependency table not found")
           PYEOF
 
-      - name: Verify Android patches
+      - name: Verify Android build configuration
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "=== prism-engine Cargo.toml ==="
+          echo "=== C compiler ==="
+          echo "$CC"
+          "$CC" --version
+
+          echo ""
+          echo "=== Rust linker ==="
+          echo "$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"
+
+          echo ""
+          echo "=== Cargo.toml ==="
           cat crates/prism-engine/Cargo.toml
 
           echo ""
