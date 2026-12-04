@@ -40,38 +40,46 @@ jobs:
           targets: aarch64-linux-android
           components: rust-src
 
-      - name: Install Android NDK
+      - name: Install Android SDK and NDK
         uses: android-actions/setup-android@v3
         with:
-          ndk-version: r27c
+          packages: 'platform-tools ndk;27.2.12479018'
 
       - name: Configure Cargo for Android
         shell: bash
         run: |
           set -euo pipefail
 
-          test -n "${ANDROID_NDK_HOME:-}" || {
-            echo "ANDROID_NDK_HOME is not set"
-            exit 1
-          }
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/.android/sdk}}"
+          NDK_DIR="$SDK_ROOT/ndk/27.2.12479018"
 
-          LINKER="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          if [ ! -d "$NDK_DIR" ]; then
+            echo "ERROR: NDK not found at $NDK_DIR"
+            echo "ANDROID_HOME=${ANDROID_HOME:-not set}"
+            echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-not set}"
+            exit 1
+          fi
+
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
+          READELF="$TOOLCHAIN/llvm-readelf"
 
           if [ ! -x "$LINKER" ]; then
-            echo "Android linker not found: $LINKER"
+            echo "ERROR: Android linker not found: $LINKER"
             exit 1
           fi
 
+          if [ ! -x "$READELF" ]; then
+            echo "ERROR: llvm-readelf not found: $READELF"
+            exit 1
+          fi
+
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_LLVM_READELF=$READELF" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$LINKER" >> "$GITHUB_ENV"
 
-          LLVM_READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
-
-          if [ ! -x "$LLVM_READELF" ]; then
-            echo "llvm-readelf not found: $LLVM_READELF"
-            exit 1
-          fi
-
-          echo "ANDROID_LLVM_READELF=$LLVM_READELF" >> "$GITHUB_ENV"
+          echo "Android NDK configured successfully"
+          "$LINKER" --version
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -89,7 +97,6 @@ jobs:
 
           manifest = Path("crates/prism-engine/Cargo.toml")
           content = manifest.read_text()
-
           lines = content.splitlines(keepends=True)
 
           lib_start = None
@@ -123,7 +130,6 @@ jobs:
 
           manifest.write_text(content)
 
-          # Exclude rustix from Android.
           old = """[target.'cfg(target_os = "linux")'.dependencies]"""
           new = """[target.'cfg(all(target_os = "linux", not(target_os = "android")))'.dependencies]"""
 
