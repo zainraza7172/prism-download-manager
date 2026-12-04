@@ -1,0 +1,183 @@
+name: Android Engine Check
+
+on:
+  push:
+    branches: [main, android-poc]
+    paths:
+      - 'crates/prism-engine/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/android-engine-check.yml'
+  pull_request:
+    paths:
+      - 'crates/prism-engine/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/android-engine-check.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-android-arm64:
+    name: Build prism-engine for Android ARM64
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+          components: rust-src
+
+      - name: Install Android NDK
+        uses: android-actions/setup-android@v3
+        with:
+          ndk-version: r27c
+
+      - name: Configure Cargo for Android
+        run: |
+          # Use NDK's clang as linker for aarch64-linux-android
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang" >> $GITHUB_ENV
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: prism-engine-android-${{ hashFiles('Cargo.lock') }}
+
+      - name: Apply Android build patches (CI only, modifies checked-out copy)
+        run: |
+          set -euo pipefail
+          ENGINE_DIR="crates/prism-engine"
+          CARGO_TOML="$ENGINE_DIR/Cargo.toml"
+
+          # ===== 1. Add crate-type for cdylib/staticlib output =====
+          # Use Python to properly handle TOML structure
+          python3 <<'PYEOF'
+import sys
+
+with open('crates/prism-engine/Cargo.toml', 'r') as f:
+    lines = f.readlines()
+
+# Check if [lib] section exists and has crate-type
+has_lib_section = False
+has_crate_type = False
+lib_section_end = -1
+
+for i, line in enumerate(lines):
+    stripped = line.strip()
+    if stripped == '[lib]':
+        has_lib_section = True
+        # Find end of [lib] section (next section or EOF)
+        for j in range(i + 1, len(lines)):
+            if lines[j].strip().startswith('['):
+                lib_section_end = j
+                break
+        if lib_section_end == -1:
+            lib_section_end = len(lines)
+        # Check for crate-type in this section
+        for j in range(i + 1, lib_section_end):
+            if 'crate-type' in lines[j]:
+                has_crate_type = True
+                break
+        break
+
+if not has_lib_section:
+    # Add [lib] section at end of file
+    lines.append('\n[lib]\n')
+    lines.append('crate-type = ["cdylib", "staticlib", "rlib"]\n')
+    print("Added [lib] section with crate-type")
+elif not has_crate_type:
+    # Insert crate-type inside existing [lib] section
+    lines.insert(lib_section_end, 'crate-type = ["cdylib", "staticlib", "rlib"]\n')
+    print("Added crate-type to existing [lib] section")
+else:
+    print("[lib] section already has crate-type; no change needed")
+
+with open('crates/prism-engine/Cargo.toml', 'w') as f:
+    f.writelines(lines)
+PYEOF
+
+          # ===== 2. Fix rustix dependency: exclude on Android =====
+          # Android uses target_os = "android", NOT target_env
+          # Change: [target.'cfg(target_os = "linux")'.dependencies]
+          # To:     [target.'cfg(all(target_os = "linux", not(target_os = "android")))'.dependencies]
+          python3 <<'PYEOF'
+with open('crates/prism-engine/Cargo.toml', 'r') as f:
+    content = f.read()
+
+old = '[target.\'cfg(target_os = "linux")\'.dependencies]'
+new = '[target.\'cfg(all(target_os = "linux", not(target_os = "android")))\'.dependencies]'
+
+if old in content:
+    content = content.replace(old, new)
+    print("Updated rustix dependency cfg for Android exclusion")
+else:
+    print("WARNING: Expected rustix dependency line not found")
+
+with open('crates/prism-engine/Cargo.toml', 'w') as f:
+    f.write(content)
+PYEOF
+
+      - name: Patch storage.rs for Android (CI only, modifies checked-out copy)
+        run: |
+          set -euo pipefail
+          # The allocate() function uses:
+          # - #[cfg(windows)]
+          # - #[cfg(target_os = "linux")]  <- uses rustix
+          # - #[cfg(not(any(windows, target_os = "linux")))]
+          #
+          # On Android, target_os = "android" (NOT "linux"), so the linux block is NOT compiled.
+          # The third block #[cfg(not(any(windows, target_os = "linux")))] WILL match Android.
+          # This means Android falls through to the fallback set_len() - which is CORRECT.
+          #
+          # However, rustix is still a dependency for target_os = "linux" which includes Android
+          # in Cargo's cfg evaluation. We already fixed the dependency cfg above.
+          #
+          # The source code cfg is ALREADY CORRECT for Android:
+          # - Android target_os = "android" → doesn't match target_os = "linux"
+          # - Android target_os = "android" → matches not(any(windows, target_os = "linux"))
+          # - Falls back to file.set_len(size) - correct behavior.
+          #
+          # NO SOURCE CODE CHANGE NEEDED IN storage.rs.
+          # The dependency cfg fix in Cargo.toml is sufficient.
+          echo "storage.rs cfg conditions are already correct for Android (target_os = 'android')"
+          echo "No source patch needed."
+
+      - name: Verify patches applied
+        run: |
+          echo "=== Cargo.toml ==="
+          cat crates/prism-engine/Cargo.toml
+          echo ""
+          echo "=== storage.rs allocate() function (unchanged, verified correct) ==="
+          sed -n '/fn allocate/,/^}/p' crates/prism-engine/src/storage.rs
+
+      - name: Build prism-engine for Android ARM64
+        run: |
+          cargo build -p prism-engine --target aarch64-linux-android --release --verbose
+
+      - name: Verify output library
+        run: |
+          LIB_PATH="target/aarch64-linux-android/release/libprism_engine.so"
+          echo "=== File type ==="
+          file "$LIB_PATH"
+          echo ""
+          echo "=== Size ==="
+          ls -lh "$LIB_PATH"
+          echo ""
+          echo "=== Architecture ==="
+          ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf -h "$LIB_PATH" | grep -E "Class|Machine"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: prism-engine-android-arm64
+          path: target/aarch64-linux-android/release/libprism_engine.so
+          retention-days: 7
